@@ -1,282 +1,163 @@
-from collections import Counter
-from io import BytesIO
-import json
-import math
-import re
-from urllib.error import HTTPError, URLError
-from urllib.parse import urlencode
-from urllib.request import Request, urlopen
-from zipfile import BadZipFile
+from __future__ import annotations
 
-from docx import Document
-from docx.opc.exceptions import PackageNotFoundError
-from flask import Flask, render_template, request
-from pypdf import PdfReader
-from pypdf.errors import PdfReadError
-from werkzeug.exceptions import RequestEntityTooLarge
+import pandas as pd
+import streamlit as st
 
+from skillgap.core import (
+    GapAnalysis,
+    analyze_gap,
+    build_pdf_report,
+    extract_resume_text,
+)
 
-app = Flask(__name__)
-app.config["MAX_CONTENT_LENGTH"] = 16 * 1024 * 1024
+MAX_UPLOAD_BYTES = 10 * 1024 * 1024
 
-ALLOWED_EXTENSIONS = {".docx", ".pdf", ".txt"}
-MAX_SEARCH_PHRASES = 5
-SEARCH_RESULTS_PER_PHRASE = 5
-WIKIPEDIA_API_URL = "https://en.wikipedia.org/w/api.php"
-WORD_PATTERN = re.compile(r"(?u)\b\w+\b")
-IGNORED_MATCH_WORDS = {
-    "a", "about", "after", "all", "also", "am", "an", "and", "any", "are",
-    "as", "at", "be", "because", "been", "before", "between", "both", "but",
-    "by", "can", "could", "did", "do", "does", "during", "each", "for",
-    "from", "had", "has", "have", "he", "her", "here", "him", "his", "how",
-    "i", "if", "in", "into", "is", "it", "its", "may", "me", "might", "more",
-    "most", "my", "no", "not", "of", "on", "or", "our", "out", "over",
-    "per", "she", "should", "so", "some", "such", "than", "that", "the",
-    "their", "them", "then", "there", "these", "they", "this", "those",
-    "through", "to", "under", "up", "us", "was", "we", "were", "what",
-    "when", "where", "which", "who", "why", "will", "with", "would", "you",
-    "your",
-}
+st.set_page_config(
+    page_title="CV skills gap analyzer",
+    page_icon=":material/assignment:",
+    layout="wide",
+)
 
+st.title("CV skills gap analyzer", icon=":material/assignment:")
+st.caption(
+    "Compare a CV with a job description and get a clear, downloadable skills-gap report."
+)
+st.info(
+    "Your uploaded CV is processed in memory for this analysis. "
+    "The app does not save or send it to an external service."
+)
 
-def extract_text(filename: str, content: bytes) -> str:
-    """Extract plain text from a supported document without saving the upload."""
-    extension = filename.replace("\\", "/").rsplit("/", 1)[-1].rsplit(".", 1)
-    if len(extension) != 2:
-        raise ValueError(f"{filename}: file must have a .docx, .pdf, or .txt extension.")
+with st.form("gap_analysis_form"):
+    uploaded_cv = st.file_uploader(
+        "Upload a CV",
+        type=["pdf", "docx", "txt"],
+        help="Supported formats: text-based PDF, DOCX, and plain text. Maximum size: 10 MB.",
+    )
+    job_description = st.text_area(
+        "Paste the job description",
+        height=220,
+        placeholder="Paste the responsibilities and requirements from the job posting.",
+    )
+    additional_skills = st.text_input(
+        "Additional required skills (optional)",
+        placeholder="Comma-separated, e.g. stakeholder management, Figma",
+        help="Add important skills that may not be in the built-in technology vocabulary.",
+    )
+    submitted = st.form_submit_button(
+        "Analyze skills gap",
+        type="primary",
+        width="stretch",
+    )
 
-    file_extension = f".{extension[-1].lower()}"
-    if file_extension not in ALLOWED_EXTENSIONS:
-        raise ValueError(f"{filename}: only .docx, .pdf, and .txt files are supported.")
+if submitted:
+    st.session_state.pop("gap_analysis", None)
+    st.session_state.pop("cv_filename", None)
 
-    if file_extension == ".txt":
-        try:
-            text = content.decode("utf-8-sig")
-        except UnicodeDecodeError:
-            try:
-                text = content.decode("utf-16")
-            except UnicodeDecodeError as exc:
-                raise ValueError(f"{filename}: text file must use UTF-8 or UTF-16 encoding.") from exc
-    elif file_extension == ".docx":
-        try:
-            document = Document(BytesIO(content))
-        except (BadZipFile, PackageNotFoundError) as exc:
-            raise ValueError(f"{filename}: this is not a readable Word document.") from exc
-        text = "\n".join(paragraph.text for paragraph in document.paragraphs)
+    if uploaded_cv is None:
+        st.error("Upload a CV before starting the analysis.")
+    elif uploaded_cv.size > MAX_UPLOAD_BYTES:
+        st.error("The CV is larger than 10 MB. Upload a smaller file.")
+    elif not job_description.strip():
+        st.error("Paste a job description before starting the analysis.")
     else:
         try:
-            reader = PdfReader(BytesIO(content))
-            if reader.is_encrypted:
-                raise ValueError(f"{filename}: password-protected PDFs are not supported.")
-            text = "\n".join(page.extract_text() or "" for page in reader.pages)
-        except PdfReadError as exc:
-            raise ValueError(f"{filename}: this is not a readable PDF.") from exc
-
-    if not text.strip():
-        raise ValueError(f"{filename}: no readable text was found. Scanned PDFs need OCR.")
-
-    return text.strip()
-
-
-def search_wikipedia(query: str) -> list[dict[str, str]]:
-    """Search English Wikipedia and return matching article introductions."""
-    parameters = {
-        "action": "query",
-        "generator": "search",
-        "gsrsearch": query,
-        "gsrnamespace": 0,
-        "gsrlimit": SEARCH_RESULTS_PER_PHRASE,
-        "prop": "extracts",
-        "exintro": 1,
-        "explaintext": 1,
-        "exchars": 5000,
-        "exlimit": "max",
-        "format": "json",
-        "formatversion": 2,
-    }
-    url = WIKIPEDIA_API_URL + "?" + urlencode(parameters)
-    search_request = Request(
-        url,
-        headers={
-            "User-Agent": (
-                "PlagiarismChecker/1.0 "
-                "(https://www.mediawiki.org/wiki/API:Etiquette)"
+            resume_text = extract_resume_text(uploaded_cv.name, uploaded_cv.getvalue())
+            st.session_state["gap_analysis"] = analyze_gap(
+                resume_text,
+                job_description,
+                additional_skills,
             )
-        },
+            st.session_state["cv_filename"] = uploaded_cv.name
+        except ValueError as exc:
+            st.error(str(exc))
+
+analysis: GapAnalysis | None = st.session_state.get("gap_analysis")
+if analysis is not None:
+    st.header("Your skills gap report")
+    st.caption(
+        f"Compared with {st.session_state.get('cv_filename', 'the uploaded CV')}. "
+        "This checks whether skills are mentioned; it does not measure proficiency."
     )
-    try:
-        with urlopen(search_request, timeout=10) as response:
-            payload = json.loads(response.read(2_000_000).decode("utf-8"))
-    except (HTTPError, URLError, TimeoutError) as exc:
-        raise ValueError(
-            "Wikipedia search is temporarily unavailable. Please try again later."
-        ) from exc
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise ValueError("Wikipedia returned an unreadable search response.") from exc
 
-    if not isinstance(payload, dict):
-        raise ValueError("Wikipedia returned an invalid search response.")
-    if "error" in payload:
-        raise ValueError("Wikipedia search could not be completed.")
+    if not analysis.required_skills:
+        st.warning(
+            "No skills were recognized in the job description. Add skills in "
+            "'Additional required skills' and submit the analysis again."
+        )
+    else:
+        with st.container(horizontal=True):
+            st.metric(
+                "Required skills matched",
+                f"{len(analysis.matched_skills)} / {len(analysis.required_skills)}",
+                border=True,
+            )
+            st.metric(
+                "Skills coverage",
+                f"{analysis.match_percent:.0f}%",
+                border=True,
+            )
 
-    query_data = payload.get("query")
-    if not isinstance(query_data, dict):
-        raise ValueError("Wikipedia returned an invalid search response.")
-    pages = query_data.get("pages", [])
-    if not isinstance(pages, list):
-        raise ValueError("Wikipedia returned an invalid search response.")
+        st.progress(
+            analysis.match_percent / 100,
+            text="Share of recognized job skills also mentioned in the CV",
+        )
 
-    results = []
-    for page in pages:
-        if not isinstance(page, dict) or not page.get("extract"):
-            continue
-        page_id = page.get("pageid")
-        title = page.get("title")
-        if page_id is None or not title:
-            continue
-        results.append(
+        chart_data = pd.DataFrame(
             {
-                "title": str(title),
-                "url": f"https://en.wikipedia.org/?curid={page_id}",
-                "excerpt": str(page["extract"]),
+                "Status": ["Matched", "Missing"],
+                "Skills": [
+                    len(analysis.matched_skills),
+                    len(analysis.missing_skills),
+                ],
             }
         )
-    return results
+        st.echarts_chart(
+            {
+                "tooltip": {"trigger": "axis"},
+                "dataset": {"source": chart_data},
+                "xAxis": {"type": "value", "min": 0},
+                "yAxis": {"type": "category"},
+                "series": [
+                    {
+                        "type": "bar",
+                        "encode": {"x": "Skills", "y": "Status"},
+                        "label": {"show": True, "position": "right"},
+                    }
+                ],
+            },
+            alt=(
+                f"{len(analysis.matched_skills)} required skills matched and "
+                f"{len(analysis.missing_skills)} not found in the CV"
+            ),
+        )
 
+        matched_column, missing_column = st.columns(2)
+        with matched_column:
+            st.subheader("Skills found in both")
+            if analysis.matched_skills:
+                st.dataframe(
+                    pd.DataFrame({"Skill": analysis.matched_skills}),
+                    hide_index=True,
+                    alt="Required skills that are mentioned in both the CV and job description",
+                )
+            else:
+                st.caption("No required skills were found in the CV.")
 
-def _search_phrases(text: str) -> list[list[str]]:
-    words = WORD_PATTERN.findall(text)
-    if not words:
-        raise ValueError("The uploaded document does not contain searchable text.")
+        with missing_column:
+            st.subheader("Potential skills gaps")
+            if analysis.missing_skills:
+                st.dataframe(
+                    pd.DataFrame({"Skill": analysis.missing_skills}),
+                    hide_index=True,
+                    alt="Required skills not found in the CV",
+                )
+            else:
+                st.success("All recognized required skills were found in the CV.")
 
-    words_per_phrase = 12
-    phrase_count = min(MAX_SEARCH_PHRASES, max(1, math.ceil(len(words) / words_per_phrase)))
-    if phrase_count == 1:
-        starts = [0]
-    else:
-        last_start = max(0, len(words) - words_per_phrase)
-        starts = [
-            round(index * last_start / (phrase_count - 1))
-            for index in range(phrase_count)
-        ]
-    return [
-        words[start : start + words_per_phrase]
-        for start in starts
-    ]
-
-
-def compare_with_wikipedia(text: str) -> dict[str, object]:
-    """Estimate sampled text overlap with English Wikipedia article introductions."""
-    phrases = _search_phrases(text)
-    total_words = 0
-    overall_matched_words = 0
-    sources: dict[str, dict[str, object]] = {}
-
-    for phrase in phrases:
-        searchable_words = [
-            word.lower()
-            for word in phrase
-            if len(word) > 2 and word.lower() not in IGNORED_MATCH_WORDS
-        ]
-        if not searchable_words:
-            continue
-        total_words += len(searchable_words)
-        phrase_counts = Counter(searchable_words)
-        best_phrase_match = 0
-        source_matches: dict[str, tuple[int, str, dict[str, str]]] = {}
-
-        for result in search_wikipedia(" ".join(phrase)):
-            snippet_words = [
-                word.lower()
-                for word in WORD_PATTERN.findall(result["excerpt"])
-                if len(word) > 2 and word.lower() not in IGNORED_MATCH_WORDS
-            ]
-            overlap = sum((phrase_counts & Counter(snippet_words)).values())
-            required_overlap = max(2, math.ceil(len(searchable_words) * 0.35))
-            if overlap < required_overlap:
-                continue
-
-            best_phrase_match = max(best_phrase_match, overlap)
-            previous = source_matches.get(result["url"])
-            if previous is None or overlap > previous[0]:
-                source_matches[result["url"]] = (overlap, result["excerpt"], result)
-
-        overall_matched_words += best_phrase_match
-        for url, (overlap, snippet, result) in source_matches.items():
-            source = sources.setdefault(
-                url,
-                {
-                    "title": result["title"],
-                    "url": url,
-                    "matched_words": 0,
-                    "excerpt": snippet[:500],
-                    "excerpt_overlap": 0,
-                },
-            )
-            source["matched_words"] = int(source["matched_words"]) + overlap
-            if overlap > int(source["excerpt_overlap"]):
-                source["excerpt"] = snippet[:500]
-                source["excerpt_overlap"] = overlap
-
-    source_results = [
-        {
-            "title": source["title"],
-            "url": source["url"],
-            "similarity": round(int(source["matched_words"]) / total_words * 100, 1),
-            "excerpt": source["excerpt"],
-        }
-        for source in sources.values()
-        if total_words
-    ]
-    source_results.sort(key=lambda result: result["similarity"], reverse=True)
-    return {
-        "similarity": round(overall_matched_words / total_words * 100, 1) if total_words else 0.0,
-        "sources": source_results[:10],
-    }
-
-
-@app.route("/", methods=["GET", "POST"])
-def index():
-    error = None
-    document_name = None
-    result: dict[str, object] | None = None
-
-    if request.method == "POST":
-        uploaded_file = request.files.get("document")
-        if uploaded_file is None or not uploaded_file.filename:
-            error = "Please choose one document to check."
-        else:
-            try:
-                document_name = uploaded_file.filename.replace("\\", "/").rsplit("/", 1)[-1]
-                content = uploaded_file.read()
-                if not content:
-                    raise ValueError(f"{document_name}: the file is empty.")
-                text = extract_text(document_name, content)
-                result = compare_with_wikipedia(text)
-            except ValueError as exc:
-                error = str(exc)
-                document_name = None
-
-    return render_template(
-        "index.html",
-        error=error,
-        document_name=document_name,
-        result=result,
+    st.download_button(
+        "Download PDF report",
+        data=build_pdf_report(analysis),
+        file_name="cv-skills-gap-report.pdf",
+        mime="application/pdf",
+        icon=":material/download:",
     )
-
-
-@app.errorhandler(413)
-def request_too_large(error: RequestEntityTooLarge):
-    return (
-        render_template(
-            "index.html",
-            error=f"Upload too large (HTTP {error.code}). Please keep it under 16 MB.",
-            document_name=None,
-            result=None,
-        ),
-        413,
-    )
-
-
-if __name__ == "__main__":
-    app.run()
